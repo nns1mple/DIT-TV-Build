@@ -54,6 +54,20 @@ jobs:
           d="$RUNNER_TEMP/aosp11"
           test -c /dev/kvm || { echo 'No KVM device';exit 2; }
           sudo chmod a+rw /dev/kvm
+          for group in kvm cvdnetwork virtaccess render; do getent group "$group" >/dev/null || sudo groupadd --system "$group"; done
+          sudo usermod -aG kvm,cvdnetwork,virtaccess,render "$USER"
+          # The current Actions shell does not inherit supplementary groups until a new login.
+          sudo -u "$USER" id
+          sudo ip link add name cvd-ebr type bridge || true
+          sudo ip link add name cvd-mbr type bridge || true
+          sudo ip link add name cvd-wbr type bridge || true
+          for kind in e m w; do
+            dev="cvd-${kind}tap-01"; bridge="cvd-${kind}br"
+            sudo ip tuntap add dev "$dev" mode tap user "$USER" group cvdnetwork || true
+            sudo ip link set "$dev" master "$bridge"
+            sudo ip link set "$bridge" up
+            sudo ip link set "$dev" up
+          done
           # Check host prerequisites; launch only the isolated virtual device.
           sudo modprobe vhost_vsock || true
           sudo modprobe tun || true
@@ -65,11 +79,12 @@ jobs:
           cd "$d/images"
           launch_cvd --help > "$d/launch-help.txt" 2>&1 || true
           grep -E 'memory_mb|cpus|gpu_mode|vm_manager|daemon' "$d/launch-help.txt" | head -40 || true
-          trap 'stop_cvd >/dev/null 2>&1 || true' EXIT
+          trap 'sudo -u "$USER" env HOME="$HOME" ANDROID_HOST_OUT="$ANDROID_HOST_OUT" ANDROID_PRODUCT_OUT="$ANDROID_PRODUCT_OUT" "$d/host/bin/stop_cvd" >/dev/null 2>&1 || true' EXIT
           start=$(date +%s)
-          if ! timeout 180 launch_cvd --daemon --cpus=2 --memory_mb=1024 --gpu_mode=guest_swiftshader > "$d/launch.log" 2>&1; then
-            tail -n 40 "$d/launch.log"; exit 1
+          if ! timeout 240 sudo -u "$USER" env HOME="$HOME" ANDROID_HOST_OUT="$ANDROID_HOST_OUT" ANDROID_PRODUCT_OUT="$ANDROID_PRODUCT_OUT" PATH="$PATH" "$d/host/bin/launch_cvd" --daemon --cpus=2 --memory_mb=1024 --gpu_mode=guest_swiftshader --report_anonymous_usage_stats=n > "$d/launch.log" 2>&1; then
+            tail -n 60 "$d/launch.log"; find "$HOME" -maxdepth 5 -name kernel.log -exec tail -n 20 {} \; || true; exit 1
           fi
+          adb connect 127.0.0.1:6520 || true
           adb devices
           for i in $(seq 1 90); do
             if [ "$(adb -e shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then break; fi
