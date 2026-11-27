@@ -81,8 +81,8 @@ jobs:
           grep -E 'memory_mb|cpus|gpu_mode|vm_manager|daemon|metrics|usage_stats|x_res|y_res' "$d/launch-help.txt" | head -40 || true
           trap 'sudo -u "$USER" env HOME="$HOME" ANDROID_HOST_OUT="$ANDROID_HOST_OUT" ANDROID_PRODUCT_OUT="$ANDROID_PRODUCT_OUT" "$d/host/bin/stop_cvd" >/dev/null 2>&1 || true' EXIT
           start=$(date +%s)
-          if ! timeout 240 sudo -u "$USER" env HOME="$HOME" ANDROID_HOST_OUT="$ANDROID_HOST_OUT" ANDROID_PRODUCT_OUT="$ANDROID_PRODUCT_OUT" PATH="$PATH" "$d/host/bin/launch_cvd" --daemon --cpus=2 --memory_mb=1024 --gpu_mode=guest_swiftshader > "$d/launch.log" 2>&1; then
-            tail -n 60 "$d/launch.log"; find "$HOME" -maxdepth 5 -name kernel.log -exec tail -n 20 {} \; || true; exit 1
+          if ! timeout 240 sudo -u "$USER" env HOME="$HOME" ANDROID_HOST_OUT="$ANDROID_HOST_OUT" ANDROID_PRODUCT_OUT="$ANDROID_PRODUCT_OUT" PATH="$PATH" "$d/host/bin/launch_cvd" --daemon --cpus=2 --memory_mb=2048 --gpu_mode=gfxstream > "$d/launch.log" 2>&1; then
+            tail -n 60 "$d/launch.log"; find "$HOME" -maxdepth 5 -name kernel.log -exec tail -n 30 {} \; || true; find "$HOME" -maxdepth 5 -name logcat -exec grep -E "FATAL|Composer|hwcomposer|SurfaceFlinger" {} \; | tail -n 50 || true; exit 1
           fi
           adb connect 127.0.0.1:6520 || true
           adb devices
