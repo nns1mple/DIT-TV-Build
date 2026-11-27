@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   donor:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 22
     steps:
       - name: Acquire official SDK TV test image
@@ -21,6 +21,12 @@ jobs:
           df -h / | tee "$RUNNER_TEMP/dit-report/disk.txt"
           free -m | tee "$RUNNER_TEMP/dit-report/ram.txt"
           test -d "$ANDROID_HOME"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          if ! command -v sdkmanager; then
+            sdk=$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager -print -quit)
+            test -n "$sdk"; export PATH="$(dirname "$sdk"):$PATH"
+          fi
+          for d in "$ANDROID_HOME/cmdline-tools/latest/bin" "$ANDROID_HOME/platform-tools" "$ANDROID_HOME/emulator" "$(dirname "$(command -v sdkmanager)")"; do echo "$d" >> "$GITHUB_PATH"; done
           sdkmanager --list > "$RUNNER_TEMP/sdk-list.txt"
           grep -F 'system-images;android-30;android-tv;x86' "$RUNNER_TEMP/sdk-list.txt"
           sdkmanager --install 'system-images;android-30;android-tv;x86'
@@ -49,7 +55,7 @@ jobs:
           report="$RUNNER_TEMP/dit-report"
           echo no | avdmanager create avd --force -n dit_donor -k 'system-images;android-30;android-tv;x86'
           start=$(date +%s)
-          emulator -avd dit_donor -port 5580 -no-window -no-audio -no-snapshot -no-boot-anim -memory 1024 -cores 4 -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          emulator -avd dit_donor -port 5580 -no-window -no-audio -no-snapshot -memory 1024 -cores 4 -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true' EXIT
           a(){ adb -s emulator-5580 "$@"; }
