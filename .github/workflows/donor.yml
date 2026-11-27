@@ -110,8 +110,9 @@ jobs:
             export PATH="$RUNNER_TEMP/ota-tools/bin:$PATH"
             export LD_LIBRARY_PATH="$RUNNER_TEMP/ota-tools/lib64:$RUNNER_TEMP/ota-tools/lib"
           fi
-          if command -v lpunpack && command -v lpdump; then
-            lpdump "$RUNNER_TEMP/system-part2.img" > "$RUNNER_TEMP/dit-report/super-layout.txt"
+          for tool in lpunpack lpdump lpmake avbtool e2fsdroid add_img_to_target_files img_from_target_files; do if command -v "$tool" >/dev/null; then echo "$tool: available"; else echo "$tool: missing"; fi; done | tee "$RUNNER_TEMP/dit-report/host-tools.txt"
+          if command -v lpunpack; then
+            if command -v lpdump; then lpdump "$RUNNER_TEMP/system-part2.img" > "$RUNNER_TEMP/dit-report/super-layout.txt"; fi
             mkdir -p "$RUNNER_TEMP/logical"
             lpunpack "$RUNNER_TEMP/system-part2.img" "$RUNNER_TEMP/logical"
             for image in "$RUNNER_TEMP/logical/"*.img; do
@@ -128,7 +129,11 @@ jobs:
               if command -v avbtool; then avbtool info_image --image "$image" > "$RUNNER_TEMP/avb-info.txt" 2>&1 || true
                 grep -E '^[[:space:]]*(Algorithm|Flags|Footer version|VBMeta offset|VBMeta size|Original image size|Partition Name):' "$RUNNER_TEMP/avb-info.txt" | tee "$RUNNER_TEMP/dit-report/$base-avb.txt" || true;fi
             done
-          else echo "Matching-generation lpunpack/lpdump unavailable" | tee "$RUNNER_TEMP/dit-report/super-tool-status.txt"; fi
+          else echo "Matching-generation lpunpack unavailable" | tee "$RUNNER_TEMP/dit-report/super-tool-status.txt"; fi
+          if command -v avbtool; then
+            avbtool info_image --image "$RUNNER_TEMP/system-part1.img" > "$RUNNER_TEMP/vbmeta-info.txt" 2>&1 || true
+            grep -E '^[[:space:]]*(Algorithm|Flags|Rollback Index|Partition Name|Image Size|Hash Algorithm):' "$RUNNER_TEMP/vbmeta-info.txt" | tee "$RUNNER_TEMP/dit-report/vbmeta-descriptors.txt" || true
+          fi
           # Query the public AOSP CI catalog independently, without downloading restricted binaries.
           for branch in aosp-android11-release aosp-android11-dev aosp-android11-gsi aosp-android11-platform-release aosp-android11-mainline-release aosp-android11-qpr3-release aosp-android11-mainline-sparse-2021-jan-release; do
             code=$(curl -Ls --max-time 30 -o "$RUNNER_TEMP/branch.json" -w '%{http_code}' "https://ci.android.com/builds/branches/$branch/status.json" || true)
