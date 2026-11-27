@@ -1,41 +1,58 @@
 name: Private compiled input access
 on:
   push:
+    branches: [main]
     paths: ['.github/workflows/private-inputs.yml']
   workflow_dispatch:
-permissions:
-  contents: read
+permissions: {}
+concurrency:
+  group: private-input-check
+  cancel-in-progress: true
 jobs:
   access:
+    if: github.repository == 'nns1mple/DIT-TV-Build' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
-      - name: Check public runner token isolation
+      - name: Verify scoped credential and pinned compiled inputs
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if gh api repos/nns1mple/DIT-TV-OS/actions/artifacts/15227928946 --jq '.id' >/dev/null 2>&1; then
-            echo 'Private artifact access available'
-          else
-            echo 'Default public repository token cannot read private DIT artifacts'
-          fi
-      - name: Retrieve and verify existing compiled components privately
-        env:
-          GH_TOKEN: ${{ secrets.DIT_PRIVATE_ARTIFACT_READ }}
+          DIT_TOKEN: ${{ secrets.DIT_PRIVATE_ARTIFACT_READ }}
         shell: bash
         run: |
           set -euo pipefail
           set +x
-          if [ -z "$GH_TOKEN" ]; then
-            echo 'BLOCKED: repository Actions secret DIT_PRIVATE_ARTIFACT_READ is not configured. No private files were fetched.'
-            exit 1
-          fi
           umask 077
+          if [ -z "$DIT_TOKEN" ]; then echo 'Secret absent'; exit 1; fi
           dir=$(mktemp -d)
           trap 'rm -rf "$dir"' EXIT
-          # Never publish the downloaded archives, source files, credentials or signing material.
-          gh run download 46060516260 --repo nns1mple/DIT-TV-OS --name DIT-TV-OS-stock-trial-and-source --dir "$dir/home" >/dev/null
-          gh run download 46061115714 --repo nns1mple/DIT-TV-OS --name DITVpn-Wg-APKs --dir "$dir/vpn" >/dev/null
-          printf '%s  %s\n' 736c92247e99a93d020c763e28c6448ace4f9a8dc8625d5e296715e2f8432bfb "$dir/home/DITHome-system-component-unsigned.apk" | sha256sum -c -
-          printf '%s  %s\n' 8bc4d89b015066f1d393ee5a7f4adc7976200b1713f966ba628756475518d8e4 "$dir/vpn/DITVpn-release-unsigned.apk" | sha256sum -c -
-          echo 'Private compiled input verification passed; no APKs or sources published'
+          # Never echo HTTP response bodies or signed redirect URLs.
+          printf 'header = "Authorization: Bearer %s"\n' "$DIT_TOKEN" > "$dir/auth"
+          unset DIT_TOKEN
+          base=https://api.github.com/repos/nns1mple/DIT-TV-OS
+          status() {
+            curl -q --config "$dir/auth" --silent --max-time 25 -H 'Accept: application/vnd.github+json' -o /dev/null -w '%{http_code}' "$1"
+          }
+          meta=$(status "$base")
+          run=$(status "$base/actions/runs/46060516260")
+          list=$(status "$base/actions/runs/46060516260/artifacts")
+          home=$(status "$base/actions/artifacts/15227928946")
+          vpn=$(status "$base/actions/artifacts/15228932207")
+          printf 'Repository metadata: HTTP %s\nWorkflow run: HTTP %s\nArtifact list: HTTP %s\nHome artifact metadata: HTTP %s\nVPN artifact metadata: HTTP %s\n' "$meta" "$run" "$list" "$home" "$vpn"
+          # Curl strips authorization on cross-host redirect unless explicitly told otherwise.
+          download() {
+            local id="$1" digest="$2" dest="$3" code
+            code=$(curl -q --config "$dir/auth" --silent --location --proto '=https' --proto-redir '=https' --max-time 180 -o "$dest" -w '%{http_code}' "$base/actions/artifacts/$id/zip")
+            printf 'Pinned archive HTTP %s\n' "$code"
+            [ "$code" = 200 ] || return 1
+            printf '%s  %s\n' "$digest" "$dest" | sha256sum --check --status
+          }
+          ok=1
+          download 15227928946 5e7993ac9abb034fcc331304e864ae4f10aad6de166e11490b2bd68de7bbcdf9 "$dir/home.zip" || ok=0
+          download 15228932207 59c8d223acfad52193c1e23f34549286d9c8d4351aa586e27f6a51b109c8a3ed "$dir/vpn.zip" || ok=0
+          rm -f "$dir/auth"
+          [ "$ok" = 1 ] || { echo 'Pinned archive access or digest verification failed'; exit 1; }
+          unzip -p "$dir/home.zip" DITHome-system-component-unsigned.apk > "$dir/home.apk" 2>/dev/null
+          unzip -p "$dir/vpn.zip" DITVpn-release-unsigned.apk > "$dir/vpn.apk" 2>/dev/null
+          printf '%s  %s\n' 736c92247e99a93d020c763e28c6448ace4f9a8dc8625d5e296715e2f8432bfb "$dir/home.apk" | sha256sum --check --status
+          printf '%s  %s\n' 8bc4d89b015066f1d393ee5a7f4adc7976200b1713f966ba628756475518d8e4 "$dir/vpn.apk" | sha256sum --check --status
+          echo 'Pinned private inputs verified. No caches or artifacts published.'
