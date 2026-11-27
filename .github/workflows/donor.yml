@@ -97,6 +97,38 @@ jobs:
               fi
             done
           done
+          # system disk contains a dynamic super partition. Obtain matching-generation
+          # AOSP host tools from a confirmed public Android 11 build, not a random binary mirror.
+          mkdir -p "$RUNNER_TEMP/ota-tools"
+          base="https://ci.android.com/builds/submitted/16961227/aosp_x86_64-userdebug/latest"
+          obtained=false
+          for suffix in raw/otatools.zip artifacts/otatools.zip otatools.zip; do
+            if curl -fsSL --retry 1 --max-time 120 "$base/$suffix" -o "$RUNNER_TEMP/otatools.zip" && unzip -tq "$RUNNER_TEMP/otatools.zip"; then obtained=true;break;fi
+          done
+          if [ "$obtained" = true ]; then
+            unzip -q "$RUNNER_TEMP/otatools.zip" -d "$RUNNER_TEMP/ota-tools"
+            export PATH="$RUNNER_TEMP/ota-tools/bin:$PATH"
+            export LD_LIBRARY_PATH="$RUNNER_TEMP/ota-tools/lib64:$RUNNER_TEMP/ota-tools/lib"
+          fi
+          if command -v lpunpack && command -v lpdump; then
+            lpdump "$RUNNER_TEMP/system-part2.img" > "$RUNNER_TEMP/dit-report/super-layout.txt"
+            mkdir -p "$RUNNER_TEMP/logical"
+            lpunpack "$RUNNER_TEMP/system-part2.img" "$RUNNER_TEMP/logical"
+            for image in "$RUNNER_TEMP/logical/"*.img; do
+              [ -s "$image" ] || continue
+              base=$(basename "$image")
+              fmt=$(file -b "$image")
+              printf '%s: %s (%s bytes)\n' "$base" "$fmt" "$(stat -c %s "$image")" | tee -a "$RUNNER_TEMP/dit-report/logical-formats.txt"
+              if printf '%s' "$fmt" | grep -Eq 'ext[234] filesystem'; then
+                for path in / /app /priv-app /system/app /system/priv-app; do
+                  echo "=== $base $path ==="; debugfs -R "ls -p $path" "$image" 2>/dev/null || true
+                done | tee -a "$RUNNER_TEMP/dit-report/logical-packages.txt"
+                dumpe2fs -h "$image" 2>/dev/null | grep -E '^(Block count|Free blocks|Block size|Inode count|Free inodes):' | tee "$RUNNER_TEMP/dit-report/$base-geometry.txt" || true
+              fi
+              if command -v avbtool; then avbtool info_image --image "$image" > "$RUNNER_TEMP/avb-info.txt" 2>&1 || true
+                grep -E '^[[:space:]]*(Algorithm|Flags|Footer version|VBMeta offset|VBMeta size|Original image size|Partition Name):' "$RUNNER_TEMP/avb-info.txt" | tee "$RUNNER_TEMP/dit-report/$base-avb.txt" || true;fi
+            done
+          else echo "Matching-generation lpunpack/lpdump unavailable" | tee "$RUNNER_TEMP/dit-report/super-tool-status.txt"; fi
           # Query the public AOSP CI catalog independently, without downloading restricted binaries.
           for branch in aosp-android11-release aosp-android11-dev aosp-android11-gsi aosp-android11-platform-release aosp-android11-mainline-release aosp-android11-qpr3-release aosp-android11-mainline-sparse-2021-jan-release; do
             code=$(curl -Ls --max-time 30 -o "$RUNNER_TEMP/branch.json" -w '%{http_code}' "https://ci.android.com/builds/branches/$branch/status.json" || true)
