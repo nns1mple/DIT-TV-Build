@@ -1,0 +1,82 @@
+name: Android 11 TV donor acquisition and baseline
+on:
+  push:
+    paths: ['.github/workflows/donor.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: donor-baseline
+  cancel-in-progress: true
+jobs:
+  donor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    steps:
+      - name: Acquire official SDK TV test image
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/dit-report"
+          df -h / | tee "$RUNNER_TEMP/dit-report/disk.txt"
+          free -m | tee "$RUNNER_TEMP/dit-report/ram.txt"
+          test -d "$ANDROID_HOME"
+          sdkmanager --list > "$RUNNER_TEMP/sdk-list.txt"
+          grep -F 'system-images;android-30;android-tv;x86' "$RUNNER_TEMP/sdk-list.txt"
+          sdkmanager --install 'system-images;android-30;android-tv;x86'
+          donor="$ANDROID_HOME/system-images/android-30/android-tv/x86"
+          test -s "$donor/system.img"
+          find "$donor" -maxdepth 1 -type f -printf '%f %s bytes\n' | sort | tee "$RUNNER_TEMP/dit-report/image-files.txt"
+          file "$donor/system.img" | tee "$RUNNER_TEMP/dit-report/image-format.txt"
+          sha256sum "$donor/system.img" | sed 's@  .*@  system.img@' | tee "$RUNNER_TEMP/dit-report/image-sha256.txt"
+          command -v debugfs
+          command -v e2fsck
+          command -v resize2fs
+          command -v mke2fs
+          command -v adb
+          command -v emulator
+      - name: Prepare emulator acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          test -r /dev/kvm
+          emulator -accel-check
+      - name: Boot untouched TV image and measure
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/dit-report"
+          echo no | avdmanager create avd --force -n dit_donor -k 'system-images;android-30;android-tv;x86'
+          start=$(date +%s)
+          emulator -avd dit_donor -port 5580 -no-window -no-audio -no-snapshot -no-boot-anim -memory 1024 -cores 4 -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          a(){ adb -s emulator-5580 "$@"; }
+          for i in $(seq 1 150); do
+            if [ "$(a shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then break; fi
+            sleep 2
+          done
+          test "$(a shell getprop sys.boot_completed | tr -d '\r')" = 1
+          echo "Boot seconds: $(($(date +%s)-start))" | tee "$report/boot.txt"
+          sleep 20
+          for p in ro.build.version.release ro.build.version.sdk ro.build.type ro.build.tags ro.product.cpu.abi ro.boot.verifiedbootstate ro.boot.veritymode; do
+            printf '%s=' "$p"; a shell getprop "$p" | tr -d '\r'
+          done | tee "$report/properties.txt"
+          a shell pm list packages -s | sort | tee "$report/packages.txt"
+          a shell cat /proc/meminfo > "$report/meminfo.txt"
+          a shell dumpsys meminfo | tail -n 25 > "$report/memory-summary.txt"
+          a shell dumpsys cpuinfo | tail -n 1 > "$report/cpu-total.txt"
+          a shell ps -A | wc -l > "$report/process-lines.txt"
+          a shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME | tee "$report/home.txt"
+          a shell am start -W -a android.settings.SETTINGS | tee "$report/settings-launch.txt"
+          a shell input keyevent 3
+          echo 'BASELINE BOOT PASSED (unmodified SDK image, not DIT)'
+      - name: Upload diagnostics only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: donor-diagnostics
+          path: ${{ runner.temp }}/dit-report/
+          if-no-files-found: warn
+          retention-days: 1
