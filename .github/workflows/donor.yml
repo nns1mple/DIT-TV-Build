@@ -48,31 +48,61 @@ jobs:
           sha256sum "$donor/system.img" | sed 's@  .*@  system.img@' > "$RUNNER_TEMP/dit-report/image-sha256.txt"
           find "$donor" -maxdepth 1 -type f -printf '%f %s bytes\n' | sort > "$RUNNER_TEMP/dit-report/image-files.txt"
           grep -E '^ro\.(build\.(version\.(release|sdk)|type|tags)|product\.(cpu\.abi|device))=' "$donor/build.prop" > "$RUNNER_TEMP/dit-report/build-properties.txt" || true
-          # Read-only filesystem inspection. Convert sparse image if needed.
-          if file "$donor/system.img" | grep -q "Android sparse"; then
-            sudo apt-get update -qq
-            sudo apt-get install -y android-sdk-libsparse-utils
-            simg2img "$donor/system.img" "$RUNNER_TEMP/system.raw"
-            image="$RUNNER_TEMP/system.raw"
-          else image="$donor/system.img"; fi
+          # SDK TV system.img is a GPT disk, not a single ext4 partition.
           command -v debugfs
           command -v e2fsck
           command -v resize2fs
           command -v mke2fs
-          for path in / /system /app /priv-app /system/app /system/priv-app /system/product/app /system/product/priv-app /product/app /product/priv-app; do
-            echo "=== $path ==="; debugfs -R "ls -p $path" "$image" 2>/dev/null || true
-          done | tee "$RUNNER_TEMP/dit-report/filesystem-inventory.txt"
-          dumpe2fs -h "$image" 2>/dev/null | grep -E '^(Filesystem features|Block count|Free blocks|Block size|Inode count|Free inodes):' | tee "$RUNNER_TEMP/dit-report/filesystem-geometry.txt" || true
-          python3 -c 'import sys,os; f=open(sys.argv[1],"rb"); f.seek(-64,os.SEEK_END); print("AVB footer magic present:",f.read(4)==b"AVBf")' "$image" | tee "$RUNNER_TEMP/dit-report/avb-footer.txt"
-          # Obtain only open-source inspection tool. Do not copy donor signing data or keys to artifacts.
+          command -v sfdisk
           curl -fsSL --retry 2 --max-time 30 "https://android.googlesource.com/platform/external/avb/+/android-11.0.0_r48/avbtool.py?format=TEXT" | base64 -d > "$RUNNER_TEMP/avbtool.py" || true
-          if [ -s "$RUNNER_TEMP/avbtool.py" ]; then python3 "$RUNNER_TEMP/avbtool.py" info_image --image "$image" > "$RUNNER_TEMP/avb-info.txt" 2>&1 || true; grep -E "^(Algorithm|Flags|Footer version|VBMeta offset|VBMeta size|Original image size):" "$RUNNER_TEMP/avb-info.txt" | tee "$RUNNER_TEMP/dit-report/avb-summary.txt" || true; fi
+          for disk in system vendor; do
+            sfdisk --json "$donor/$disk.img" > "$RUNNER_TEMP/dit-report/$disk-gpt.json"
+            python3 - "$donor/$disk.img" "$RUNNER_TEMP/dit-report/$disk-gpt.json" "$RUNNER_TEMP" "$disk" <<'PY'
+          import json,os,sys,shutil
+          path,table,out,disk=sys.argv[1:]
+          t=json.load(open(table))["partitiontable"]
+          assert t["label"]=="gpt"
+          sector=t.get("sectorsize",512)
+          size=os.path.getsize(path)
+          for i,p in enumerate(t["partitions"]):
+              start=p["start"]*sector
+              n=p["size"]*sector
+              assert 0<start<size and 0<n<=size-start
+              dest=os.path.join(out,f"{disk}-part{i+1}.img")
+              with open(path,"rb") as src,open(dest,"xb") as dst:
+                  src.seek(start)
+                  left=n
+                  while left:
+                      b=src.read(min(left,4*1024*1024))
+                      assert b
+                      if not any(b):dst.seek(len(b),1)
+                      else:dst.write(b)
+                      left-=len(b)
+                  dst.truncate(n)
+              print(f"{disk} partition {i+1}: {p.get('name','(unnamed)')} {n} bytes")
+          PY
+            for image in "$RUNNER_TEMP/$disk"-part*.img; do
+              base=$(basename "$image")
+              fmt=$(file -b "$image")
+              printf '%s: %s\n' "$base" "$fmt" | tee -a "$RUNNER_TEMP/dit-report/partition-formats.txt"
+              if printf '%s' "$fmt" | grep -Eq 'ext[234] filesystem'; then
+                for path in / /system /app /priv-app /system/app /system/priv-app /system/product/app /system/product/priv-app /etc /system/etc; do
+                  echo "=== $base $path ==="; debugfs -R "ls -p $path" "$image" 2>/dev/null || true
+                done | tee -a "$RUNNER_TEMP/dit-report/filesystem-inventory.txt"
+                dumpe2fs -h "$image" 2>/dev/null | grep -E '^(Filesystem features|Block count|Free blocks|Block size|Inode count|Free inodes):' | tee "$RUNNER_TEMP/dit-report/$base-geometry.txt" || true
+              fi
+              if [ -s "$RUNNER_TEMP/avbtool.py" ]; then
+                python3 "$RUNNER_TEMP/avbtool.py" info_image --image "$image" > "$RUNNER_TEMP/avb-info.txt" 2>&1 || true
+                grep -E '^(Algorithm|Flags|Footer version|VBMeta offset|VBMeta size|Original image size):' "$RUNNER_TEMP/avb-info.txt" | tee "$RUNNER_TEMP/dit-report/$base-avb.txt" || true
+              fi
+            done
+          done
           # Query the public AOSP CI catalog independently, without downloading restricted binaries.
           for branch in aosp-android11-release aosp-android11-dev aosp-android11-gsi aosp-android11-platform-release aosp-android11-mainline-release aosp-android11-qpr3-release aosp-android11-mainline-sparse-2021-jan-release; do
             code=$(curl -Ls --max-time 30 -o "$RUNNER_TEMP/branch.json" -w '%{http_code}' "https://ci.android.com/builds/branches/$branch/status.json" || true)
             printf '%s HTTP %s\n' "$branch" "$code" | tee -a "$RUNNER_TEMP/dit-report/aosp-ci.txt"
             if [ "$code" = 200 ]; then
-              python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print([(t.get("ID"),t.get("last_known_good_build")) for t in d.get("targets",[]) if "x86" in str(t.get("ID","")) and ("tv" in str(t.get("ID","")) or "gsi" in str(t.get("ID","")))])' "$RUNNER_TEMP/branch.json" | tee -a "$RUNNER_TEMP/dit-report/aosp-ci.txt" || true
+              python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print([(t.get("ID"),t.get("last_known_good_build")) for t in d.get("targets",[]) if "tv" in str(t.get("ID","")).lower() or "atv" in str(t.get("ID","")).lower() or "x86" in str(t.get("ID",""))])' "$RUNNER_TEMP/branch.json" | tee -a "$RUNNER_TEMP/dit-report/aosp-ci.txt" || true
             fi
           done
           # Actual SDK installation is separately gated on explicit user license approval.
