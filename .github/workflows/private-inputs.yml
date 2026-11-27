@@ -1,0 +1,41 @@
+name: Private compiled input access
+on:
+  push:
+    paths: ['.github/workflows/private-inputs.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  access:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Check public runner token isolation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh api repos/nns1mple/DIT-TV-OS/actions/artifacts/15227928946 --jq '.id' >/dev/null 2>&1; then
+            echo 'Private artifact access available'
+          else
+            echo 'Default public repository token cannot read private DIT artifacts'
+          fi
+      - name: Retrieve and verify existing compiled components privately
+        env:
+          GH_TOKEN: ${{ secrets.DIT_PRIVATE_ARTIFACT_READ }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          if [ -z "$GH_TOKEN" ]; then
+            echo 'BLOCKED: repository Actions secret DIT_PRIVATE_ARTIFACT_READ is not configured. No private files were fetched.'
+            exit 1
+          fi
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -rf "$dir"' EXIT
+          # Never publish the downloaded archives, source files, credentials or signing material.
+          gh run download 46060516260 --repo nns1mple/DIT-TV-OS --name DIT-TV-OS-stock-trial-and-source --dir "$dir/home" >/dev/null
+          gh run download 46061115714 --repo nns1mple/DIT-TV-OS --name DITVpn-Wg-APKs --dir "$dir/vpn" >/dev/null
+          printf '%s  %s\n' 736c92247e99a93d020c763e28c6448ace4f9a8dc8625d5e296715e2f8432bfb "$dir/home/DITHome-system-component-unsigned.apk" | sha256sum -c -
+          printf '%s  %s\n' 8bc4d89b015066f1d393ee5a7f4adc7976200b1713f966ba628756475518d8e4 "$dir/vpn/DITVpn-release-unsigned.apk" | sha256sum -c -
+          echo 'Private compiled input verification passed; no APKs or sources published'
