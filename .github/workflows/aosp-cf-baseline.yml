@@ -83,6 +83,22 @@ jobs:
               dst.write_bytes(kernel)
               print(f"Original kernel: header={version}, bytes={size}", flush=True)
           PY
+          # Record exact boot header lengths before any emulator changes.
+          python3 - "$d/images" <<'PY'
+          import pathlib, struct, sys
+          root = pathlib.Path(sys.argv[1])
+          def u32(h, n):
+              return struct.unpack_from("<I", h, n)[0]
+          with (root/"boot.img").open("rb") as f:
+              b=f.read(4096)
+          with (root/"vendor_boot.img").open("rb") as f:
+              v=f.read(4096)
+          assert b[:8]==b"ANDROID!" and v[:8]==b"VNDRBOOT", "Invalid boot headers"
+          print("boot: version=%d kernel_bytes=%d ramdisk_bytes=%d" % (u32(b,40),u32(b,8),u32(b,12)))
+          print("vendor_boot: version=%d page_size=%d vendor_ramdisk_bytes=%d dtb_bytes=%d" % (u32(v,8),u32(v,12),u32(v,24),u32(v,2100)))
+          for label,size in (("generic ramdisk",u32(b,12)),("vendor ramdisk",u32(v,24)),("DTB",u32(v,2100))):
+              if size==0: print("Zero-length section:",label)
+          PY
           file "$d/images/original-kernel"
           sha256sum "$d/images/boot.img" "$d/images/original-kernel"
           curl -fsSL --retry 2 --max-time 60 'https://android.googlesource.com/device/google/cuttlefish_prebuilts/+/3eb0aa994bc43944b6da573c098edabd2b7e06ca/bootloader/qemu_x86_64/u-boot.rom?format=TEXT' | base64 -d > "$d/images/bootloader.qemu"
@@ -135,7 +151,13 @@ jobs:
           done
           if [ "$legacy" = 1 ]; then
             echo "DIT QEMU compatibility: explicit AC97 audio backend" >&2
-            exec /usr/bin/qemu-system-x86_64.dit-real -audiodev none,id=dit_headless "${args[@]}"
+            trace=()
+            for ev in virtio_blk_handle_read virtio_blk_handle_write virtio_queue_notify virtio_error; do
+              if /usr/bin/qemu-system-x86_64.dit-real -trace help 2>/dev/null | grep -Fx "$ev" >/dev/null; then
+                trace+=(-trace "enable=$ev")
+              fi
+            done
+            exec /usr/bin/qemu-system-x86_64.dit-real -audiodev none,id=dit_headless "${trace[@]}" "${args[@]}"
           fi
           exec /usr/bin/qemu-system-x86_64.dit-real "${args[@]}"
           SH
@@ -170,6 +192,11 @@ jobs:
             if grep -q 'could not open kernel file' "$d/launch.log"; then
               echo "Launcher still refers to a missing kernel"
               find "$HOME" -maxdepth 4 -type f -name '*kernel*' -ls || true
+              break
+            fi
+            if grep -q 'virtio: zero sized buffers are not allowed' "$d/launch.log"; then
+              echo "VirtIO rejected an empty descriptor; collecting boot and block trace"
+              grep -E 'virtio_blk_handle|virtio_error|zero sized buffers' "$d/launch.log" | tail -n 40 || true
               break
             fi
             if grep -q 'no default audio driver available' "$d/launch.log"; then
