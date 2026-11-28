@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   baseline:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 18
     steps:
       - name: Boot public AOSP reference only, with live host diagnostics
@@ -31,8 +31,9 @@ jobs:
           trap cleanup EXIT
           df -h "$d"
           free -h
-          ls -l /dev/kvm /dev/vhost-vsock
+          ls -l /dev/kvm
           test -c /dev/kvm
+          if [ ! -c /dev/vhost-vsock ]; then sudo modprobe vhost_vsock; fi
           test -c /dev/vhost-vsock
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends qemu-system-x86 >/dev/null
@@ -139,7 +140,8 @@ jobs:
           exec /usr/bin/qemu-system-x86_64.dit-real "${args[@]}"
           SH
           sudo install -m 0755 "$d/qemu-wrapper" /usr/bin/qemu-system-x86_64
-          /usr/bin/qemu-system-x86_64 --version
+          /usr/bin/qemu-system-x86_64 --version | tee "$d/qemu-version.txt"
+          grep -F "version 6.2" "$d/qemu-version.txt"
           # With CPUs paused, timeout 124 demonstrates that the device initializes.
           rc=0
           timeout 4 /usr/bin/qemu-system-x86_64 -machine pc,accel=tcg -m 128 -nodefaults -display none -monitor none -serial none -S -device AC97 > "$d/audio-probe.log" 2>&1 || rc=$?
@@ -164,6 +166,7 @@ jobs:
             ps -eo pid,stat,etime,pcpu,rss,comm --sort=-pcpu | head -15 || true
             adb devices -l || true
             tail -n 15 "$d/launch.log" || true
+            if [ -f "$HOME/cuttlefish_runtime/kernel.log" ]; then tail -n 12 "$HOME/cuttlefish_runtime/kernel.log"; fi
             if grep -q 'could not open kernel file' "$d/launch.log"; then
               echo "Launcher still refers to a missing kernel"
               find "$HOME" -maxdepth 4 -type f -name '*kernel*' -ls || true
