@@ -1,0 +1,42 @@
+name: Locate matching Cuttlefish QEMU firmware
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/qemu-firmware.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  locate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Resolve exact donor manifest and bootloader provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import urllib.request,xml.etree.ElementTree as ET,re,base64,hashlib
+          base='https://ci.android.com/builds/submitted/16961227/aosp_cf_x86_phone-userdebug/latest/'
+          manifest=None
+          for prefix in ('raw/','artifacts/',''):
+              for n in ('manifest_16961227.xml','manifest.xml'):
+                  try:
+                      with urllib.request.urlopen(base+prefix+n,timeout=12) as res: data=res.read()
+                      x=ET.fromstring(data)
+                      if x.tag=='manifest':manifest=x;print('Manifest verified:',prefix+n);break
+                  except Exception:pass
+              if manifest is not None:break
+          if manifest is None:raise SystemExit('Exact build manifest not available')
+          projects=[p for p in manifest.findall('project') if 'cuttlefish' in p.attrib.get('name','') or 'u-boot' in p.attrib.get('name','')]
+          for p in projects:print('Source:',p.attrib.get('name'),p.attrib.get('revision'))
+          for p in projects:
+              name=p.attrib['name'];rev=p.attrib.get('revision','')
+              if not re.fullmatch('[0-9a-f]{40}',rev):continue
+              for path in ('bootloader/qemu_x86_64/u-boot.rom','bootloader/qemu/u-boot.rom','bootloader/qemu_x86_64/bootloader.qemu','bootloader/qemu_x86_64/u-boot.bin','bootloader/qemu/bootloader','vsoc_x86/bootloader.mk','vsoc_x86_64/bootloader.mk'):
+                  try:
+                      url='https://android.googlesource.com/'+name+'/+/'+rev+'/'+path+'?format=TEXT'
+                      with urllib.request.urlopen(url,timeout=12) as res:data=base64.b64decode(res.read(),validate=False)
+                      if len(data)>65536:print('Matching source binary:',url,'bytes',len(data),'sha256',hashlib.sha256(data).hexdigest())
+                      elif path.endswith('.mk'):print('Matching build definition:',path,data.decode(errors='replace')[:4000])
+                  except Exception:pass
+          PY
