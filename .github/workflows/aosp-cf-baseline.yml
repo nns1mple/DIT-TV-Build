@@ -116,17 +116,37 @@ jobs:
           if grep -q 'use_bootloader (' "$d/help.txt"; then args+=(--use_bootloader=true); fi
           if grep -q 'mobile_bridge_name (' "$d/help.txt"; then args+=(--mobile_bridge_name=cvd-mbr); fi
           if grep -q 'restart_subprocesses (' "$d/help.txt"; then args+=(--restart_subprocesses=false); fi
-          if grep -q 'qemu_binary_dir (' "$d/help.txt"; then args+=(--qemu_binary_dir="$d/qemu"); fi
+          if grep -q 'qemu_binary_dir (' "$d/help.txt"; then args+=(--qemu_binary_dir=/usr/bin); fi
           if grep -q 'adb_mode (' "$d/help.txt"; then args+=(--adb_mode=vsock_half_tunnel); fi
-          # QEMU 8+ needs an explicit audio backend for legacy AC97 on headless hosts.
-          mkdir "$d/qemu"
-          cat > "$d/qemu/qemu-system-x86_64" <<'SH'
+          # Apply the compatibility wrapper even if the old launcher ignores qemu_binary_dir.
+          # The runner is disposable. The Android guest and verified boot are unchanged.
+          sudo dpkg-divert --local --rename --add --divert /usr/bin/qemu-system-x86_64.dit-real /usr/bin/qemu-system-x86_64
+          cat > "$d/qemu-wrapper" <<'SH'
           #!/bin/bash
-          exec /usr/bin/qemu-system-x86_64 -audio none "$@"
+          set -e
+          args=()
+          legacy=0
+          for arg in "$@"; do
+            case "$arg" in
+              AC97) args+=(AC97,audiodev=dit_headless); legacy=1 ;;
+              *) args+=("$arg") ;;
+            esac
+          done
+          if [ "$legacy" = 1 ]; then
+            echo "DIT QEMU compatibility: explicit AC97 audio backend" >&2
+            exec /usr/bin/qemu-system-x86_64.dit-real -audiodev none,id=dit_headless "${args[@]}"
+          fi
+          exec /usr/bin/qemu-system-x86_64.dit-real "${args[@]}"
           SH
-          chmod +x "$d/qemu/qemu-system-x86_64"
-          ln -s /usr/bin/qemu-img "$d/qemu/qemu-img"
-          "$d/qemu/qemu-system-x86_64" --version
+          sudo install -m 0755 "$d/qemu-wrapper" /usr/bin/qemu-system-x86_64
+          /usr/bin/qemu-system-x86_64 --version
+          # With CPUs paused, timeout 124 demonstrates that the device initializes.
+          rc=0
+          timeout 4 /usr/bin/qemu-system-x86_64 -machine pc,accel=tcg -m 128 -nodefaults -display none -monitor none -serial none -S -device AC97 > "$d/audio-probe.log" 2>&1 || rc=$?
+          cat "$d/audio-probe.log"
+          if [ "$rc" != 124 ]; then echo "AC97 initialization failed: $rc"; exit 1; fi
+          grep -F 'DIT QEMU compatibility: explicit AC97 audio backend' "$d/audio-probe.log"
+          echo "Standalone AC97 initialization passed"
           df -h "$d"
           sudo -u "$u" env HOME="$HOME" ANDROID_HOST_OUT="$ANDROID_HOST_OUT" ANDROID_PRODUCT_OUT="$ANDROID_PRODUCT_OUT" PATH="$PATH" "$d/host/bin/launch_cvd" "${args[@]}" > "$d/launch.log" 2>&1 &
           pid=$!
