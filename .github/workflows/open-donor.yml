@@ -80,18 +80,31 @@ jobs:
           launch_cvd --help > "$d/launch-help.txt" 2>&1 || true
           grep -E 'memory_mb|cpus|gpu_mode|vm_manager|daemon|metrics|usage_stats|x_res|y_res' "$d/launch-help.txt" | head -40 || true
           trap 'sudo -u "$USER" env HOME="$HOME" ANDROID_HOST_OUT="$ANDROID_HOST_OUT" ANDROID_PRODUCT_OUT="$ANDROID_PRODUCT_OUT" "$d/host/bin/stop_cvd" >/dev/null 2>&1 || true' EXIT
+          # Run the VMM in the foreground as a background child; observe guest boot via ADB
+          # rather than depending on the launcher's daemon boot notification.
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 >/dev/null
+          command -v qemu-system-x86_64
           start=$(date +%s)
-          if ! timeout 240 sudo -u "$USER" env HOME="$HOME" ANDROID_HOST_OUT="$ANDROID_HOST_OUT" ANDROID_PRODUCT_OUT="$ANDROID_PRODUCT_OUT" PATH="$PATH" "$d/host/bin/launch_cvd" --daemon --cpus=2 --memory_mb=2048 --gpu_mode=gfxstream > "$d/launch.log" 2>&1; then
-            tail -n 60 "$d/launch.log"; find "$HOME" -maxdepth 5 -name kernel.log -exec tail -n 30 {} \; || true; find "$HOME" -maxdepth 5 -name logcat -exec grep -E "FATAL|Composer|hwcomposer|SurfaceFlinger" {} \; | tail -n 50 || true; exit 1
-          fi
-          adb connect 127.0.0.1:6520 || true
-          adb devices
-          for i in $(seq 1 90); do
-            if [ "$(adb -e shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then break; fi
-            sleep 2
+          args=(--daemon=false --cpus=2 --memory_mb=2048 --gpu_mode=guest_swiftshader --vm_manager=qemu_cli)
+          if grep -q 'qemu_binary_dir (' "$d/launch-help.txt"; then args+=(--qemu_binary_dir=/usr/bin); fi
+          if grep -q 'adb_mode (' "$d/launch-help.txt"; then args+=(--adb_mode=vsock_half_tunnel); fi
+          sudo -u "$USER" env HOME="$HOME" ANDROID_HOST_OUT="$ANDROID_HOST_OUT" ANDROID_PRODUCT_OUT="$ANDROID_PRODUCT_OUT" PATH="$PATH" "$d/host/bin/launch_cvd" "${args[@]}" > "$d/launch.log" 2>&1 &
+          launcher=$!
+          serial=127.0.0.1:6520
+          for i in $(seq 1 120); do
+            adb connect "$serial" >/dev/null 2>&1 || true
+            if [ "$(adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then break; fi
+            if ! kill -0 "$launcher" 2>/dev/null; then echo 'Launcher exited';break;fi
+            sleep 3
           done
-          test "$(adb -e shell getprop sys.boot_completed | tr -d '\r')" = 1
+          if [ "$(adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" != 1 ]; then
+            adb devices -l
+            tail -n 80 "$d/launch.log"
+            find -L "$HOME" -maxdepth 6 -type f \( -name kernel.log -o -name logcat -o -name launcher.log \) -print -exec tail -n 60 {} \; || true
+            exit 1
+          fi
           echo "Open AOSP baseline boot seconds: $(($(date +%s)-start))"
-          adb -e shell getprop ro.build.version.release
-          adb -e shell cat /proc/meminfo | head -5
+          adb -s "$serial" shell getprop ro.build.version.release
+          adb -s "$serial" shell cat /proc/meminfo | head -5
           echo 'Baseline only; no DIT components present'
