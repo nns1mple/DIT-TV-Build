@@ -59,6 +59,31 @@ jobs:
                       dst.truncate(i.file_size)
           PY
           rm "$d/images.zip"
+          # Extract the original kernel from the matching donor boot image, not a foreign kernel.
+          python3 - "$d/images/boot.img" "$d/images/original-kernel" <<'PY'
+          import pathlib, struct, sys
+          src, dst = map(pathlib.Path, sys.argv[1:])
+          with src.open("rb") as f:
+              h = f.read(4096)
+              assert h[:8] == b"ANDROID!", "Unexpected boot image magic"
+              version = struct.unpack_from("<I", h, 40)[0]
+              size = struct.unpack_from("<I", h, 8)[0]
+              if version in (3, 4):
+                  offset = 4096
+              elif version in (0, 1, 2):
+                  offset = struct.unpack_from("<I", h, 36)[0]
+                  assert 2048 <= offset <= 65536 and not offset & (offset - 1)
+              else:
+                  raise ValueError(f"Unsupported boot header version {version}")
+              assert 0 < size <= src.stat().st_size - offset
+              f.seek(offset)
+              kernel = f.read(size)
+              assert len(kernel) == size
+              dst.write_bytes(kernel)
+              print(f"Original kernel: header={version}, bytes={size}", flush=True)
+          PY
+          file "$d/images/original-kernel"
+          sha256sum "$d/images/boot.img" "$d/images/original-kernel"
           curl -fsSL --retry 2 --max-time 60 'https://android.googlesource.com/device/google/cuttlefish_prebuilts/+/3eb0aa994bc43944b6da573c098edabd2b7e06ca/bootloader/qemu_x86_64/u-boot.rom?format=TEXT' | base64 -d > "$d/images/bootloader.qemu"
           printf '%s  %s\n' 6920e5a6fd2b013af550d2fda80d572e6e48db4be4d1cc67e539fc7eda6b1302 "$d/images/bootloader.qemu" | sha256sum -c -
           for group in kvm cvdnetwork virtaccess render; do
@@ -74,10 +99,23 @@ jobs:
             sudo ip link set "$bridge" up
             sudo ip link set "$dev" up
           done
+          # Each isolated virtual network needs a host IPv4 address for device_config.
+          sudo ip addr add 192.168.241.1/24 dev cvd-mbr
+          sudo ip addr add 192.168.242.1/24 dev cvd-wbr
+          sudo ip addr add 192.168.243.1/24 dev cvd-ebr
+          ip -br -4 addr
           export ANDROID_HOST_OUT="$d/host" ANDROID_PRODUCT_OUT="$d/images" HOME="$d/home" PATH="$d/host/bin:$PATH"
           cd "$ANDROID_PRODUCT_OUT"
           "$d/host/bin/launch_cvd" --help > "$d/help.txt" 2>&1 || true
           args=(--daemon=false --vm_manager=qemu_cli --gpu_mode=guest_swiftshader --cpus=2 --memory_mb=2048 --x_res=1280 --y_res=720)
+          if grep -q 'kernel_path (' "$d/help.txt"; then
+            args+=(--kernel_path="$d/images/original-kernel")
+          else
+            echo "Matching launcher does not advertise kernel_path"; exit 1
+          fi
+          if grep -q 'use_bootloader (' "$d/help.txt"; then args+=(--use_bootloader=true); fi
+          if grep -q 'mobile_bridge_name (' "$d/help.txt"; then args+=(--mobile_bridge_name=cvd-mbr); fi
+          if grep -q 'restart_subprocesses (' "$d/help.txt"; then args+=(--restart_subprocesses=false); fi
           if grep -q 'qemu_binary_dir (' "$d/help.txt"; then args+=(--qemu_binary_dir=/usr/bin); fi
           if grep -q 'adb_mode (' "$d/help.txt"; then args+=(--adb_mode=vsock_half_tunnel); fi
           df -h "$d"
@@ -97,6 +135,11 @@ jobs:
             ps -eo pid,stat,etime,pcpu,rss,comm --sort=-pcpu | head -15 || true
             adb devices -l || true
             tail -n 15 "$d/launch.log" || true
+            if grep -q 'could not open kernel file' "$d/launch.log"; then
+              echo "Launcher still refers to a missing kernel"
+              find "$HOME" -maxdepth 4 -type f -name '*kernel*' -ls || true
+              break
+            fi
             kill -0 "$pid" 2>/dev/null || break
             sleep 10
           done
