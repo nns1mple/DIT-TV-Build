@@ -1,0 +1,106 @@
+name: Open AOSP 11 Cuttlefish baseline diagnostics
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/aosp-cf-baseline.yml']
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: open-aosp-baseline
+  cancel-in-progress: false
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - name: Boot public AOSP reference only, with live host diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          d=$(mktemp -d "$RUNNER_TEMP/aosp-cf.XXXXXX")
+          u=$(id -un)
+          mkdir "$d/host" "$d/images" "$d/home"
+          pid=""
+          cleanup() {
+            if [ -n "$pid" ]; then
+              "$d/host/bin/stop_cvd" >/dev/null 2>&1 || true
+              kill "$pid" 2>/dev/null || true
+            fi
+            rm -rf "$d"
+          }
+          trap cleanup EXIT
+          df -h "$d"
+          free -h
+          ls -l /dev/kvm /dev/vhost-vsock
+          test -c /dev/kvm
+          test -c /dev/vhost-vsock
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 >/dev/null
+          base=https://ci.android.com/builds/submitted/16961227/aosp_cf_x86_phone-userdebug/latest/raw
+          curl -fsSL --retry 2 --max-time 300 "$base/cvd-host_package.tar.gz" -o "$d/host.tar.gz"
+          tar -xzf "$d/host.tar.gz" -C "$d/host"
+          rm "$d/host.tar.gz"
+          curl -fsSL --retry 2 --max-time 300 "$base/aosp_cf_x86_phone-img-16961227.zip" -o "$d/images.zip"
+          python3 - "$d/images.zip" "$d/images" <<'PY'
+          import sys, zipfile
+          from pathlib import Path
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              for i in z.infolist():
+                  if i.is_dir():
+                      continue
+                  if Path(i.filename).name != i.filename or i.filename in (".",".."):
+                      raise ValueError("unexpected archive path")
+                  with z.open(i) as src, (Path(sys.argv[2])/i.filename).open("xb") as dst:
+                      for chunk in iter(lambda: src.read(1048576), b""):
+                          if chunk.strip(b"\0"):
+                              dst.write(chunk)
+                          else:
+                              dst.seek(len(chunk), 1)
+                      dst.truncate(i.file_size)
+          PY
+          rm "$d/images.zip"
+          curl -fsSL --retry 2 --max-time 60 'https://android.googlesource.com/device/google/cuttlefish_prebuilts/+/3eb0aa994bc43944b6da573c098edabd2b7e06ca/bootloader/qemu_x86_64/u-boot.rom?format=TEXT' | base64 -d > "$d/images/bootloader.qemu"
+          printf '%s  %s\n' 6920e5a6fd2b013af550d2fda80d572e6e48db4be4d1cc67e539fc7eda6b1302 "$d/images/bootloader.qemu" | sha256sum -c -
+          for group in kvm cvdnetwork virtaccess render; do
+            getent group "$group" >/dev/null || sudo groupadd --system "$group"
+          done
+          sudo usermod -aG kvm,cvdnetwork,virtaccess,render "$u"
+          sudo chmod a+rw /dev/kvm /dev/vhost-vsock
+          for kind in e m w; do
+            bridge="cvd-${kind}br"; dev="cvd-${kind}tap-01"
+            sudo ip link add name "$bridge" type bridge
+            sudo ip tuntap add dev "$dev" mode tap user "$u" group cvdnetwork
+            sudo ip link set "$dev" master "$bridge"
+            sudo ip link set "$bridge" up
+            sudo ip link set "$dev" up
+          done
+          export ANDROID_HOST_OUT="$d/host" ANDROID_PRODUCT_OUT="$d/images" HOME="$d/home" PATH="$d/host/bin:$PATH"
+          cd "$ANDROID_PRODUCT_OUT"
+          "$d/host/bin/launch_cvd" --help > "$d/help.txt" 2>&1 || true
+          args=(--daemon=false --vm_manager=qemu_cli --gpu_mode=guest_swiftshader --cpus=2 --memory_mb=2048 --x_res=1280 --y_res=720)
+          if grep -q 'qemu_binary_dir (' "$d/help.txt"; then args+=(--qemu_binary_dir=/usr/bin); fi
+          if grep -q 'adb_mode (' "$d/help.txt"; then args+=(--adb_mode=vsock_half_tunnel); fi
+          df -h "$d"
+          sudo -u "$u" env HOME="$HOME" ANDROID_HOST_OUT="$ANDROID_HOST_OUT" ANDROID_PRODUCT_OUT="$ANDROID_PRODUCT_OUT" PATH="$PATH" "$d/host/bin/launch_cvd" "${args[@]}" > "$d/launch.log" 2>&1 &
+          pid=$!
+          start=$(date +%s)
+          for i in $(seq 1 36); do
+            adb connect 127.0.0.1:6520 >/dev/null 2>&1 || true
+            if [ "$(adb -s 127.0.0.1:6520 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then
+              echo "Baseline boot confirmed after $(($(date +%s)-start)) seconds"
+              adb -s 127.0.0.1:6520 shell getprop ro.build.version.sdk
+              exit 0
+            fi
+            echo "Baseline probe $i/36"
+            df -h "$d"
+            free -h
+            ps -eo pid,stat,etime,pcpu,rss,comm --sort=-pcpu | head -15 || true
+            adb devices -l || true
+            tail -n 15 "$d/launch.log" || true
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 10
+          done
+          echo "Baseline boot not confirmed"
+          tail -n 120 "$d/launch.log" || true
+          find -L "$HOME" -maxdepth 6 -type f \( -name kernel.log -o -name launcher.log \) -print -exec tail -n 60 {} \; || true
+          exit 1
