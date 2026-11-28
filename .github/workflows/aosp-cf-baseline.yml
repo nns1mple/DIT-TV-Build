@@ -116,8 +116,17 @@ jobs:
           if grep -q 'use_bootloader (' "$d/help.txt"; then args+=(--use_bootloader=true); fi
           if grep -q 'mobile_bridge_name (' "$d/help.txt"; then args+=(--mobile_bridge_name=cvd-mbr); fi
           if grep -q 'restart_subprocesses (' "$d/help.txt"; then args+=(--restart_subprocesses=false); fi
-          if grep -q 'qemu_binary_dir (' "$d/help.txt"; then args+=(--qemu_binary_dir=/usr/bin); fi
+          if grep -q 'qemu_binary_dir (' "$d/help.txt"; then args+=(--qemu_binary_dir="$d/qemu"); fi
           if grep -q 'adb_mode (' "$d/help.txt"; then args+=(--adb_mode=vsock_half_tunnel); fi
+          # QEMU 8+ needs an explicit audio backend for legacy AC97 on headless hosts.
+          mkdir "$d/qemu"
+          cat > "$d/qemu/qemu-system-x86_64" <<'SH'
+          #!/bin/bash
+          exec /usr/bin/qemu-system-x86_64 -audio none "$@"
+          SH
+          chmod +x "$d/qemu/qemu-system-x86_64"
+          ln -s /usr/bin/qemu-img "$d/qemu/qemu-img"
+          "$d/qemu/qemu-system-x86_64" --version
           df -h "$d"
           sudo -u "$u" env HOME="$HOME" ANDROID_HOST_OUT="$ANDROID_HOST_OUT" ANDROID_PRODUCT_OUT="$ANDROID_PRODUCT_OUT" PATH="$PATH" "$d/host/bin/launch_cvd" "${args[@]}" > "$d/launch.log" 2>&1 &
           pid=$!
@@ -139,6 +148,12 @@ jobs:
               echo "Launcher still refers to a missing kernel"
               find "$HOME" -maxdepth 4 -type f -name '*kernel*' -ls || true
               break
+            fi
+            if grep -q 'no default audio driver available' "$d/launch.log"; then
+              echo "QEMU audio backend still unavailable"; break
+            fi
+            if ps -eo stat,comm | awk '$1 ~ /^Z/ && $2 ~ /^qemu-system/ {found=1} END {exit !found}'; then
+              echo "QEMU exited; aborting ADB wait"; break
             fi
             kill -0 "$pid" 2>/dev/null || break
             sleep 10
