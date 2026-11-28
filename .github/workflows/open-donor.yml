@@ -85,31 +85,9 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends qemu-system-x86 >/dev/null
           command -v qemu-system-x86_64
-          # QEMU has a distinct upstream bootloader; do not rename crosvm firmware.
-          test -s "$d/images/bootloader.qemu" || {
-            base=https://ci.android.com/builds/submitted/16961227/aosp_cf_x86_phone-userdebug/latest/raw
-            found=false
-            for n in bootloader.qemu bootloader_qemu; do
-              if curl -fsSL --retry 1 --max-time 60 "$base/$n" -o "$d/bootloader-qemu.tmp"; then
-                if test "$(stat -c %s "$d/bootloader-qemu.tmp")" -gt 65536 && ! file "$d/bootloader-qemu.tmp" | grep -Eq 'HTML|JSON|ASCII text'; then
-                  mv "$d/bootloader-qemu.tmp" "$d/images/bootloader.qemu"; found=true;break
-                fi
-              fi
-            done
-            if [ "$found" != true ]; then
-              python3 - "$d/target.zip" "$d/images/bootloader.qemu" <<'PY'
-          import sys,zipfile
-          with zipfile.ZipFile(sys.argv[1]) as z:
-              hits=[n for n in z.namelist() if n.rsplit('/',1)[-1]=='bootloader.qemu']
-              print('QEMU loader candidates in official target-files:',hits)
-              if len(hits)!=1:raise SystemExit('Matching QEMU bootloader unavailable')
-              data=z.read(hits[0]);assert len(data)>65536
-              open(sys.argv[2],'xb').write(data)
-          PY
-            fi
-          }
-          file "$d/images/bootloader.qemu"
-          sha256sum "$d/images/bootloader.qemu"
+          # Exact source revision from official build 16961227 manifest.
+          curl -fsSL --retry 2 --max-time 60 'https://android.googlesource.com/device/google/cuttlefish_prebuilts/+/3eb0aa994bc43944b6da573c098edabd2b7e06ca/bootloader/qemu_x86_64/u-boot.rom?format=TEXT' | base64 -d > "$d/images/bootloader.qemu"
+          printf '%s  %s\n' 6920e5a6fd2b013af550d2fda80d572e6e48db4be4d1cc67e539fc7eda6b1302 "$d/images/bootloader.qemu" | sha256sum -c -
           start=$(date +%s)
           args=(--daemon=false --cpus=2 --memory_mb=2048 --gpu_mode=guest_swiftshader --vm_manager=qemu_cli)
           if grep -q 'qemu_binary_dir (' "$d/launch-help.txt"; then args+=(--qemu_binary_dir=/usr/bin); fi
